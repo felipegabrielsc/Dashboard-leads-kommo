@@ -13,6 +13,7 @@ import {
   suggestCategory,
   type DailyLead,
   type DayRule,
+  type ExistingDay,
   type StatusInfo,
 } from "./dailyLeads";
 import { cleanConfig } from "./dailyLeadsDb";
@@ -120,10 +121,10 @@ const plan = planDays(
     { date: "2026-11-03", counts: { engano: 2 }, pending: 0, total: 2 },
     { date: "2026-11-04", counts: { engano: 2 }, pending: 1, total: 3 },
   ],
-  new Map([
-    ["2026-11-02", { counts: { engano: 1, curriculo: 0 }, pendingCount: 0, source: "manual" as const }],
-    ["2026-11-03", { counts: { engano: 1 }, pendingCount: 0, source: "kommo" as const }],
-    ["2026-11-04", { counts: { engano: 2 }, pendingCount: 0, source: "manual" as const }],
+  new Map<string, ExistingDay>([
+    ["2026-11-02", { counts: { engano: 1, curriculo: 0 }, pendingCount: 0, source: "manual" }],
+    ["2026-11-03", { counts: { engano: 1 }, pendingCount: 0, source: "kommo" }],
+    ["2026-11-04", { counts: { engano: 2 }, pendingCount: 0, source: "manual" }],
   ]),
 );
 assert.deepEqual(

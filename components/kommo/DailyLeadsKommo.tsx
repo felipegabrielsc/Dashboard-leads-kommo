@@ -25,7 +25,10 @@ type Response = DailyPreview & { result?: WriteResult; error?: string; setup?: b
 
 function initialDraft(catalog: CatalogItem[]): Record<string, string> {
   const draft: Record<string, string> = {};
-  for (const item of catalog) draft[ruleId(item.source, item.key)] = item.categoryId || item.suggestion || "";
+  for (const item of catalog) {
+    const suggestion = item.count > 0 ? item.suggestion : null;
+    draft[ruleId(item.source, item.key)] = item.categoryId || suggestion || "";
+  }
   return draft;
 }
 
