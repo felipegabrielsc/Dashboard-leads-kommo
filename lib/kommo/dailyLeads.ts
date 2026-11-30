@@ -13,12 +13,16 @@ export const SOURCE_LABEL: Record<RuleSource, string> = {
   status: "Etapa",
 };
 
+/** Valor de categoryId da regra que tira o negócio da contagem. */
+export const IGNORE = "__ignorar";
+
 export type DayRule = { source: RuleSource; key: string; label: string; categoryId: string };
 
 export type DaySettings = { auto: boolean; startDay: string | null; pipelineIds: number[] };
 
 export type DailyLead = {
   id: number;
+  name?: string;
   createdAt: string;
   pipelineId: number | null;
   statusId: number | null;
@@ -32,11 +36,24 @@ export type StatusInfo = { pipelineId: number; id: number; name: string; pipelin
 
 export type Mark = { source: RuleSource; key: string; label: string };
 
-export type BuiltDay = { date: string; counts: Record<string, number>; pending: number; total: number };
+/** result: id do motivo, IGNORE ou null quando nenhuma regra bate. via: a marcação que decidiu. */
+export type LeadExplanation = { result: string | null; via: Mark | null; marks: Mark[] };
+
+export type DayLead = LeadExplanation & { id: number; name: string };
+
+export type BuiltDay = {
+  date: string;
+  counts: Record<string, number>;
+  pending: number;
+  /** Leads que contam no dia. Os ignorados ficam fora. */
+  total: number;
+  ignored: number;
+  leads: DayLead[];
+};
 
 export type ExistingDay = { counts: Record<string, number>; pendingCount: number; source: "manual" | "kommo" };
 
-export type PlanStatus = "novo" | "atualizar" | "igual" | "manual";
+export type PlanStatus = "novo" | "atualizar" | "igual" | "manual" | "removido";
 
 export type PlanItem = { date: string; status: PlanStatus; kommo: BuiltDay; current: ExistingDay | null };
 
@@ -78,20 +95,31 @@ export function leadMarkList(lead: DailyLead, statuses: Map<string, StatusInfo>)
   return marks;
 }
 
+export function explainLead(
+  lead: DailyLead,
+  rules: Map<string, DayRule>,
+  statuses: Map<string, StatusInfo>,
+): LeadExplanation {
+  const marks = leadMarkList(lead, statuses);
+  for (const mark of marks) {
+    if (rules.get(ruleId(mark.source, mark.key))?.categoryId === IGNORE) return { result: IGNORE, via: mark, marks };
+  }
+  for (const source of RULE_SOURCES) {
+    for (const mark of marks) {
+      if (mark.source !== source) continue;
+      const rule = rules.get(ruleId(mark.source, mark.key));
+      if (rule) return { result: rule.categoryId, via: mark, marks };
+    }
+  }
+  return { result: null, via: null, marks };
+}
+
 export function classifyLead(
   lead: DailyLead,
   rules: Map<string, DayRule>,
   statuses: Map<string, StatusInfo>,
 ): string | null {
-  const marks = leadMarkList(lead, statuses);
-  for (const source of RULE_SOURCES) {
-    for (const mark of marks) {
-      if (mark.source !== source) continue;
-      const rule = rules.get(ruleId(mark.source, mark.key));
-      if (rule) return rule.categoryId;
-    }
-  }
-  return null;
+  return explainLead(lead, rules, statuses).result;
 }
 
 const SAO_PAULO = new Intl.DateTimeFormat("en-CA", {
@@ -117,7 +145,7 @@ export function dayBounds(from: string, to: string): { from: string; to: string 
 }
 
 export function rulesMap(rules: DayRule[], categories: Category[]): Map<string, DayRule> {
-  const known = new Set(categories.map((category) => category.id));
+  const known = new Set([...categories.map((category) => category.id), IGNORE]);
   return new Map(rules.filter((rule) => known.has(rule.categoryId)).map((rule) => [ruleId(rule.source, rule.key), rule]));
 }
 
@@ -139,11 +167,15 @@ export function buildDays(input: {
     if (!inPipelines(lead, input.settings)) continue;
     const date = saoPauloDay(lead.createdAt);
     if (date < input.from || date > input.to) continue;
-    const day = days.get(date) || { date, counts: {}, pending: 0, total: 0 };
-    day.total += 1;
-    const categoryId = classifyLead(lead, input.rules, input.statuses);
-    if (categoryId) day.counts[categoryId] = (day.counts[categoryId] || 0) + 1;
-    else day.pending += 1;
+    const day = days.get(date) || { date, counts: {}, pending: 0, total: 0, ignored: 0, leads: [] };
+    const explanation = explainLead(lead, input.rules, input.statuses);
+    day.leads.push({ id: lead.id, name: lead.name || `Negócio ${lead.id}`, ...explanation });
+    if (explanation.result === IGNORE) day.ignored += 1;
+    else {
+      day.total += 1;
+      if (explanation.result) day.counts[explanation.result] = (day.counts[explanation.result] || 0) + 1;
+      else day.pending += 1;
+    }
     days.set(date, day);
   }
   return [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
@@ -155,10 +187,16 @@ function sameCounts(a: Record<string, number>, b: Record<string, number>): boole
   return true;
 }
 
-export function planDays(built: BuiltDay[], existing: Map<string, ExistingDay>): PlanItem[] {
-  return built.map((kommo) => {
+export function planDays(
+  built: BuiltDay[],
+  existing: Map<string, ExistingDay>,
+  removed: Set<string> = new Set(),
+): PlanItem[] {
+  // Dia só com leads ignorados não vira lançamento, mas o que o Kommo já montou precisa ser zerado.
+  const relevant = built.filter((kommo) => kommo.total > 0 || existing.get(kommo.date)?.source === "kommo");
+  return relevant.map((kommo) => {
     const current = existing.get(kommo.date) || null;
-    let status: PlanStatus = "novo";
+    let status: PlanStatus = removed.has(kommo.date) ? "removido" : "novo";
     if (current) {
       if (sameCounts(current.counts, kommo.counts) && current.pendingCount === kommo.pending) status = "igual";
       else status = current.source === "manual" ? "manual" : "atualizar";
@@ -173,7 +211,8 @@ export function daySummary(day: BuiltDay, categories: Category[]): string {
     .filter((category) => day.counts[category.id])
     .map((category) => `${labels.get(category.id)} ${day.counts[category.id]}`);
   const pending = day.pending ? ` · ${day.pending} sem classificação` : "";
-  return `Kommo: ${day.total} ${day.total === 1 ? "lead" : "leads"}${parts.length ? ` · ${parts.join(", ")}` : ""}${pending}.`;
+  const ignored = day.ignored ? ` · ${day.ignored} ${day.ignored === 1 ? "ignorado" : "ignorados"}` : "";
+  return `Kommo: ${day.total} ${day.total === 1 ? "lead" : "leads"}${parts.length ? ` · ${parts.join(", ")}` : ""}${pending}${ignored}.`;
 }
 
 function stripDetail(label: string): string {
@@ -206,7 +245,7 @@ export function buildCatalog(input: {
 }): CatalogItem[] {
   const statusMap = new Map(input.statuses.map((status) => [statusKey(status.pipelineId, status.id), status]));
   const items = new Map<string, CatalogItem>();
-  const known = new Set(input.categories.map((category) => category.id));
+  const known = new Set([...input.categories.map((category) => category.id), IGNORE]);
   const saved = new Map(input.rules.map((rule) => [ruleId(rule.source, rule.key), rule]));
   function touch(mark: Mark, detail: string, add: number) {
     const id = ruleId(mark.source, mark.key);

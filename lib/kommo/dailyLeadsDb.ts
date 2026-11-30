@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Category, GroupId } from "../types";
 import {
+  IGNORE,
   RULE_SOURCES,
   addDays,
   buildCatalog,
@@ -28,12 +29,17 @@ const PAGE = 1000;
 export class DailyLeadsSetupError extends Error {}
 
 const SETUP_MESSAGE = "Rode supabase/leads-diarios-kommo.sql no SQL Editor para montar os dias pelo Kommo.";
+const ADJUST_MESSAGE = "Rode supabase/leads-diarios-kommo-ajustes.sql no SQL Editor para ignorar marcações e remover dias.";
 
-function check(error: { code?: string; message?: string } | null) {
+type DbError = { code?: string; message?: string };
+
+function missingSetup(error: DbError): boolean {
+  return missingRelation(error) || error.code === "42883" || error.code === "PGRST202" || error.code === "42703";
+}
+
+function check(error: DbError | null, message = SETUP_MESSAGE) {
   if (!error) return;
-  if (missingRelation(error) || error.code === "42883" || error.code === "PGRST202" || error.code === "42703") {
-    throw new DailyLeadsSetupError(SETUP_MESSAGE);
-  }
+  if (missingSetup(error)) throw new DailyLeadsSetupError(message);
   throw error;
 }
 
@@ -50,18 +56,31 @@ async function paged<T>(fetchPage: (from: number, to: number) => PromiseLike<{ d
 
 export type DayConfig = { rules: DayRule[]; settings: DaySettings };
 
+type RuleRow = { source: RuleSource; match_key: string; match_label: string; category_id: string | null; ignore?: boolean };
+
+async function loadRuleRows(client: SupabaseClient): Promise<RuleRow[]> {
+  const withIgnore = await client.from("kommo_day_rules").select("source,match_key,match_label,category_id,ignore");
+  if (withIgnore.error?.code === "42703") {
+    const plain = await client.from("kommo_day_rules").select("source,match_key,match_label,category_id");
+    check(plain.error);
+    return (plain.data || []) as RuleRow[];
+  }
+  check(withIgnore.error);
+  return (withIgnore.data || []) as RuleRow[];
+}
+
 export async function loadDayConfig(client: SupabaseClient): Promise<DayConfig> {
   const [rules, settings] = await Promise.all([
-    client.from("kommo_day_rules").select("source,match_key,match_label,category_id"),
+    loadRuleRows(client),
     client.from("kommo_day_settings").select("auto,start_day,pipeline_ids").maybeSingle(),
   ]);
-  check(rules.error);
   check(settings.error);
   const row = settings.data as { auto: boolean; start_day: string | null; pipeline_ids: (number | string)[] | null } | null;
   return {
-    rules: ((rules.data || []) as { source: RuleSource; match_key: string; match_label: string; category_id: string }[]).map(
-      (rule) => ({ source: rule.source, key: rule.match_key, label: rule.match_label, categoryId: rule.category_id }),
-    ),
+    rules: rules.flatMap((rule) => {
+      const categoryId = rule.ignore ? IGNORE : rule.category_id;
+      return categoryId ? [{ source: rule.source, key: rule.match_key, label: rule.match_label, categoryId }] : [];
+    }),
     settings: {
       auto: Boolean(row?.auto),
       startDay: row?.start_day ? String(row.start_day).slice(0, 10) : null,
@@ -96,21 +115,33 @@ export function cleanConfig(raw: unknown): DayConfig | string {
 }
 
 export async function saveDayConfig(client: SupabaseClient, config: DayConfig) {
-  check((await client.from("kommo_day_rules").delete().neq("source", "")).error);
+  const probe = await client.from("kommo_day_rules").select("ignore").limit(1);
+  const ignoreColumn = probe.error?.code !== "42703";
+  if (ignoreColumn) check(probe.error);
+  if (!ignoreColumn && config.rules.some((rule) => rule.categoryId === IGNORE)) throw new DailyLeadsSetupError(ADJUST_MESSAGE);
+  const kept: string[] = [];
   if (config.rules.length) {
-    check(
-      (
-        await client.from("kommo_day_rules").insert(
-          config.rules.map((rule) => ({
-            source: rule.source,
-            match_key: rule.key,
-            match_label: rule.label,
-            category_id: rule.categoryId,
-          })),
-        )
-      ).error,
-    );
+    const { data, error } = await client
+      .from("kommo_day_rules")
+      .upsert(
+        config.rules.map((rule) => ({
+          source: rule.source,
+          match_key: rule.key,
+          match_label: rule.label,
+          category_id: rule.categoryId === IGNORE ? null : rule.categoryId,
+          ...(ignoreColumn ? { ignore: rule.categoryId === IGNORE } : {}),
+          updated_at: new Date().toISOString(),
+        })),
+        { onConflict: "source,match_key" },
+      )
+      .select("id");
+    check(error);
+    kept.push(...((data || []) as { id: string }[]).map((row) => row.id));
   }
+  const stale = kept.length
+    ? client.from("kommo_day_rules").delete().not("id", "in", `(${kept.join(",")})`)
+    : client.from("kommo_day_rules").delete().neq("source", "");
+  check((await stale).error);
   check(
     (
       await client.from("kommo_day_settings").upsert({
@@ -164,6 +195,7 @@ async function loadStructure(client: SupabaseClient, accountId: number) {
 
 type LeadRow = {
   id: number;
+  name?: string | null;
   created_at: string;
   pipeline_id: number | null;
   status_id: number | null;
@@ -180,6 +212,7 @@ async function loadLeads(client: SupabaseClient, accountId: number, from: string
   );
   return rows.map((row) => ({
     id: Number(row.id),
+    name: row.name || "",
     createdAt: row.created_at,
     pipelineId: row.pipeline_id == null ? null : Number(row.pipeline_id),
     statusId: row.status_id == null ? null : Number(row.status_id),
@@ -217,6 +250,13 @@ async function loadExisting(client: SupabaseClient, from: string, to: string): P
   return map;
 }
 
+async function loadRemoved(client: SupabaseClient, from: string, to: string): Promise<Set<string>> {
+  const { data, error } = await client.from("kommo_day_skips").select("day").gte("day", from).lte("day", to);
+  if (error && missingSetup(error)) return new Set();
+  check(error);
+  return new Set(((data || []) as { day: string }[]).map((row) => String(row.day).slice(0, 10)));
+}
+
 export type DailyPreview = {
   from: string;
   to: string;
@@ -226,18 +266,20 @@ export type DailyPreview = {
   catalog: CatalogItem[];
   plan: PlanItem[];
   leads: number;
+  kommoBase: string;
 };
 
 export async function previewDailyLeads(
   client: SupabaseClient,
-  input: { accountId: number; from: string; to: string; config?: DayConfig },
+  input: { accountId: number; from: string; to: string; config?: DayConfig; kommoBase?: string },
 ): Promise<DailyPreview> {
-  const [categories, structure, saved, leads, existing] = await Promise.all([
+  const [categories, structure, saved, leads, existing, removed] = await Promise.all([
     loadCategories(client),
     loadStructure(client, input.accountId),
     input.config ? Promise.resolve(input.config) : loadDayConfig(client),
     loadLeads(client, input.accountId, input.from, input.to),
     loadExisting(client, input.from, input.to),
+    loadRemoved(client, input.from, input.to),
   ]);
   const statuses = new Map(structure.statuses.map((status) => [statusKey(status.pipelineId, status.id), status]));
   const built = buildDays({
@@ -255,8 +297,9 @@ export async function previewDailyLeads(
     pipelines: structure.pipelines,
     config: saved,
     catalog: buildCatalog({ leads, statuses: structure.statuses, rules: saved.rules, categories, settings: saved.settings }),
-    plan: planDays(built, existing),
+    plan: planDays(built, existing, removed),
     leads: leads.length,
+    kommoBase: input.kommoBase || "",
   };
 }
 
@@ -271,7 +314,9 @@ export async function writeDailyLeads(
   const items = input.preview.plan.filter(
     (item) =>
       wanted.has(item.date) &&
-      (item.status === "novo" || item.status === "atualizar" || (item.status === "manual" && force.has(item.date))),
+      (item.status === "novo" ||
+        item.status === "atualizar" ||
+        ((item.status === "manual" || item.status === "removido") && force.has(item.date))),
   );
   if (!items.length) return { created: 0, updated: 0, kept: 0 };
   const { data, error } = await client.rpc("kommo_write_days", {
@@ -281,7 +326,7 @@ export async function writeDailyLeads(
       counts: item.kommo.counts,
       summary: daySummary(item.kommo, input.preview.categories),
     })),
-    p_force: items.filter((item) => item.status === "manual").map((item) => item.date),
+    p_force: items.filter((item) => item.status === "manual" || item.status === "removido").map((item) => item.date),
     p_actor: input.actor,
   });
   check(error);
@@ -298,4 +343,26 @@ export async function autoDailyLeads(client: SupabaseClient, accountId: number, 
   const preview = await previewDailyLeads(client, { accountId, from: config.settings.startDay, to, config });
   const dates = preview.plan.filter((item) => item.status === "novo" || item.status === "atualizar").map((item) => item.date);
   return writeDailyLeads(client, { preview, dates, force: [], actor: "Kommo (automático)" });
+}
+
+export type RemoveResult = { days: string[]; manual: number; removed?: number };
+
+export async function removeDays(
+  client: SupabaseClient,
+  input: { from: string; to: string; onlyKommo: boolean; dryRun: boolean; actor: string },
+): Promise<RemoveResult> {
+  const { data, error } = await client.rpc("kommo_remove_days", {
+    p_from: input.from,
+    p_to: input.to,
+    p_only_kommo: input.onlyKommo,
+    p_dry_run: input.dryRun,
+    p_actor: input.actor,
+  });
+  check(error, ADJUST_MESSAGE);
+  const result = (data || {}) as { days?: string[]; manual?: number; removed?: number };
+  return {
+    days: (result.days || []).map((day) => String(day).slice(0, 10)),
+    manual: Number(result.manual) || 0,
+    ...(input.dryRun ? {} : { removed: Number(result.removed) || 0 }),
+  };
 }

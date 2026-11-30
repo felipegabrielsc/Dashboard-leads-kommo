@@ -1,10 +1,11 @@
 import { commercialEditor } from "@/lib/kommo/access";
-import { kommoCredentials } from "@/lib/kommo/client";
+import { kommoCredentials, kommoOrigin } from "@/lib/kommo/client";
 import { addDays, saoPauloDay } from "@/lib/kommo/dailyLeads";
 import {
   DailyLeadsSetupError,
   cleanConfig,
   previewDailyLeads,
+  removeDays,
   saveDayConfig,
   writeDailyLeads,
 } from "@/lib/kommo/dailyLeadsDb";
@@ -35,7 +36,7 @@ async function context() {
   if (!credentials) return { error: privateJson({ error: "Faltam KOMMO_SUBDOMAIN e KOMMO_ACCESS_TOKEN no servidor." }, 503) };
   const state = await kommoStore(editor.supabase).getState(credentials.subdomain);
   if (!state) return { error: privateJson({ error: "Sincronize o Kommo antes de montar os dias." }, 409) };
-  return { supabase: editor.supabase, accountId: state.accountId };
+  return { supabase: editor.supabase, accountId: state.accountId, kommoBase: kommoOrigin(credentials.subdomain) };
 }
 
 function failure(error: unknown) {
@@ -50,7 +51,7 @@ export async function GET(request: Request) {
     const url = new URL(request.url);
     const period = range(url.searchParams.get("from"), url.searchParams.get("to"));
     if (typeof period === "string") return privateJson({ error: period }, 400);
-    return privateJson(await previewDailyLeads(ctx.supabase, { accountId: ctx.accountId, ...period }));
+    return privateJson(await previewDailyLeads(ctx.supabase, { accountId: ctx.accountId, kommoBase: ctx.kommoBase, ...period }));
   } catch (error) {
     return failure(error);
   }
@@ -66,7 +67,7 @@ export async function PUT(request: Request) {
     const config = cleanConfig(body);
     if (typeof config === "string") return privateJson({ error: config }, 400);
     await saveDayConfig(ctx.supabase, config);
-    return privateJson(await previewDailyLeads(ctx.supabase, { accountId: ctx.accountId, ...period }));
+    return privateJson(await previewDailyLeads(ctx.supabase, { accountId: ctx.accountId, kommoBase: ctx.kommoBase, ...period }));
   } catch (error) {
     return failure(error);
   }
@@ -83,15 +84,36 @@ export async function POST(request: Request) {
     const force = Array.isArray(body.force) ? body.force.filter((day): day is string => typeof day === "string") : [];
     if (!dates.length) return privateJson({ error: "Escolha pelo menos um dia." }, 400);
     const { data } = await ctx.supabase.auth.getUser();
-    const preview = await previewDailyLeads(ctx.supabase, { accountId: ctx.accountId, ...period });
+    const preview = await previewDailyLeads(ctx.supabase, { accountId: ctx.accountId, kommoBase: ctx.kommoBase, ...period });
     const result = await writeDailyLeads(ctx.supabase, {
       preview,
       dates,
       force,
       actor: `${data.user?.email || "conta"} (Kommo)`,
     });
-    const after = await previewDailyLeads(ctx.supabase, { accountId: ctx.accountId, ...period });
+    const after = await previewDailyLeads(ctx.supabase, { accountId: ctx.accountId, kommoBase: ctx.kommoBase, ...period });
     return privateJson({ ...after, result });
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+export async function DELETE(request: Request) {
+  try {
+    const ctx = await context();
+    if ("error" in ctx) return ctx.error;
+    const body = (await request.json().catch(() => ({}))) as { from?: unknown; to?: unknown; onlyKommo?: unknown; dryRun?: unknown };
+    if (typeof body.from !== "string" || typeof body.to !== "string") return privateJson({ error: "Escolha o período." }, 400);
+    const period = range(body.from, body.to);
+    if (typeof period === "string") return privateJson({ error: period }, 400);
+    const { data } = await ctx.supabase.auth.getUser();
+    const result = await removeDays(ctx.supabase, {
+      ...period,
+      onlyKommo: body.onlyKommo !== false,
+      dryRun: Boolean(body.dryRun),
+      actor: data.user?.email || "conta",
+    });
+    return privateJson(result);
   } catch (error) {
     return failure(error);
   }
