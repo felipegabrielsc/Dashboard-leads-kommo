@@ -1,9 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { GROUP_META } from "@/lib/categories";
-import { SOURCE_LABEL, ruleId, type CatalogItem, type DayRule, type PlanItem, type PlanStatus } from "@/lib/kommo/dailyLeads";
-import type { DailyPreview, WriteResult } from "@/lib/kommo/dailyLeadsDb";
+import {
+  IGNORE,
+  SOURCE_LABEL,
+  ruleId,
+  type CatalogItem,
+  type DayLead,
+  type DayRule,
+  type PlanItem,
+  type PlanStatus,
+} from "@/lib/kommo/dailyLeads";
+import type { DailyPreview, RemoveResult, WriteResult } from "@/lib/kommo/dailyLeadsDb";
 import { formatDate } from "@/lib/format";
 import type { GroupId } from "@/lib/types";
 
@@ -12,6 +21,7 @@ const STATUS_TEXT: Record<PlanStatus, string> = {
   atualizar: "Atualiza",
   igual: "Já está igual",
   manual: "Editado à mão",
+  removido: "Removido",
 };
 
 const STATUS_CLASS: Record<PlanStatus, string> = {
@@ -19,6 +29,7 @@ const STATUS_CLASS: Record<PlanStatus, string> = {
   atualizar: "bg-[#e7f1f8] text-[#1e4d7b]",
   igual: "bg-paper text-mute",
   manual: "bg-brassSoft text-brass",
+  removido: "bg-[#fdeeee] text-wine",
 };
 
 type Response = DailyPreview & { result?: WriteResult; error?: string; setup?: boolean };
@@ -38,6 +49,11 @@ function savedDraft(catalog: CatalogItem[]): Record<string, string> {
   return draft;
 }
 
+function otherMarks(lead: DayLead) {
+  const via = lead.via;
+  return lead.marks.filter((mark) => !(via && mark.source === via.source && mark.key === via.key));
+}
+
 function defaultSelection(plan: PlanItem[]): Set<string> {
   return new Set(plan.filter((item) => item.status === "novo" || item.status === "atualizar").map((item) => item.date));
 }
@@ -55,6 +71,11 @@ export function DailyLeadsKommo() {
   const [pipelineIds, setPipelineIds] = useState<number[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [showAll, setShowAll] = useState(false);
+  const [open, setOpen] = useState<string | null>(null);
+  const [removeFrom, setRemoveFrom] = useState("");
+  const [removeTo, setRemoveTo] = useState("");
+  const [removeManual, setRemoveManual] = useState(false);
+  const [removal, setRemoval] = useState<RemoveResult | null>(null);
 
   const apply = useCallback((body: DailyPreview) => {
     setData(body);
@@ -141,8 +162,16 @@ export function DailyLeadsKommo() {
   async function create() {
     if (!data) return;
     const dates = [...selected];
-    const force = data.plan.filter((item) => item.status === "manual" && selected.has(item.date)).map((item) => item.date);
-    if (force.length && !window.confirm(`${force.length} ${force.length === 1 ? "dia editado" : "dias editados"} à mão vão receber os números do Kommo. Continuar?`)) return;
+    const force = data.plan
+      .filter((item) => (item.status === "manual" || item.status === "removido") && selected.has(item.date))
+      .map((item) => item.date);
+    if (
+      force.length &&
+      !window.confirm(
+        `${force.length} ${force.length === 1 ? "dia editado à mão ou removido vai" : "dias editados à mão ou removidos vão"} receber os números do Kommo. Continuar?`,
+      )
+    )
+      return;
     const body = await call("POST", { from, to, dates, force });
     if (body?.result) {
       const { created, updated } = body.result;
@@ -150,6 +179,42 @@ export function DailyLeadsKommo() {
         `${created} ${created === 1 ? "dia criado" : "dias criados"} e ${updated} ${updated === 1 ? "atualizado" : "atualizados"} em Leads diários.`,
       );
     }
+  }
+
+  async function remove(dryRun: boolean) {
+    setBusy(true);
+    setFailure("");
+    try {
+      const response = await fetch("/api/kommo/leads-diarios", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ from: removeFrom, to: removeTo, onlyKommo: !removeManual, dryRun }),
+      });
+      const body = (await response.json().catch(() => ({}))) as RemoveResult & { error?: string };
+      if (!response.ok) {
+        setFailure(body.error || "Não consegui remover os dias.");
+        return;
+      }
+      if (dryRun) {
+        setRemoval(body);
+        return;
+      }
+      setRemoval(null);
+      setNotice(
+        `${body.removed || 0} ${body.removed === 1 ? "dia removido" : "dias removidos"} de Leads diários. A rodada automática não os cria de novo.`,
+      );
+    } catch {
+      setFailure("Não consegui falar com o servidor.");
+    } finally {
+      setBusy(false);
+    }
+    if (!dryRun && from && to) await call("GET", undefined, { from, to });
+  }
+
+  function resultLabel(lead: DayLead): string {
+    if (lead.result === IGNORE) return "Ignorado";
+    if (!lead.result) return "Pendente";
+    return labels.get(lead.result) || lead.result;
   }
 
   function toggle(date: string) {
@@ -243,7 +308,8 @@ export function DailyLeadsKommo() {
                               value={value}
                               onChange={(event) => setDraft({ ...draft, [id]: event.target.value })}
                             >
-                              <option value="">Não usar</option>
+                              <option value="">Sem regra</option>
+                              <option value={IGNORE}>Ignorar (não conta em dia nenhum)</option>
                               {groups.map(([group, categories]) => (
                                 <optgroup key={group} label={GROUP_META[group].label}>
                                   {categories.map((category) => (
@@ -328,6 +394,7 @@ export function DailyLeadsKommo() {
                       <th className="px-3 py-2">Leads</th>
                       <th className="px-3 py-2">Motivos pelo Kommo</th>
                       <th className="px-3 py-2">Pendentes</th>
+                      <th className="px-3 py-2">Ignorados</th>
                       <th className="px-3 py-2">Situação</th>
                     </tr>
                   </thead>
@@ -336,27 +403,86 @@ export function DailyLeadsKommo() {
                       const parts = Object.entries(item.kommo.counts)
                         .sort((a, b) => b[1] - a[1])
                         .map(([id, value]) => `${labels.get(id) || id} ${value}`);
+                      const expanded = open === item.date;
                       return (
-                        <tr key={item.date} className="border-t border-line">
-                          <td className="px-3 py-2">
-                            <input
-                              type="checkbox"
-                              aria-label={`Usar ${formatDate(item.date)}`}
-                              disabled={item.status === "igual"}
-                              checked={selected.has(item.date) && item.status !== "igual"}
-                              onChange={() => toggle(item.date)}
-                            />
-                          </td>
-                          <td className="whitespace-nowrap px-3 py-2 font-medium">{formatDate(item.date)}</td>
-                          <td className="px-3 py-2">{item.kommo.total}</td>
-                          <td className="px-3 py-2">{parts.join(" · ") || "—"}</td>
-                          <td className="px-3 py-2">{item.kommo.pending || "—"}</td>
-                          <td className="px-3 py-2">
-                            <span className={`rounded px-2 py-0.5 text-xs font-semibold ${STATUS_CLASS[item.status]}`}>
-                              {STATUS_TEXT[item.status]}
-                            </span>
-                          </td>
-                        </tr>
+                        <Fragment key={item.date}>
+                          <tr className="border-t border-line">
+                            <td className="px-3 py-2">
+                              <input
+                                type="checkbox"
+                                aria-label={`Usar ${formatDate(item.date)}`}
+                                disabled={item.status === "igual"}
+                                checked={selected.has(item.date) && item.status !== "igual"}
+                                onChange={() => toggle(item.date)}
+                              />
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 font-medium">
+                              <button
+                                type="button"
+                                className="underline-offset-2 hover:underline"
+                                aria-expanded={expanded}
+                                onClick={() => setOpen(expanded ? null : item.date)}
+                              >
+                                {expanded ? "▾" : "▸"} {formatDate(item.date)}
+                              </button>
+                            </td>
+                            <td className="px-3 py-2">{item.kommo.total}</td>
+                            <td className="px-3 py-2">{parts.join(" · ") || "—"}</td>
+                            <td className="px-3 py-2">{item.kommo.pending || "—"}</td>
+                            <td className="px-3 py-2">{item.kommo.ignored || "—"}</td>
+                            <td className="px-3 py-2">
+                              <span className={`rounded px-2 py-0.5 text-xs font-semibold ${STATUS_CLASS[item.status]}`}>
+                                {STATUS_TEXT[item.status]}
+                              </span>
+                            </td>
+                          </tr>
+                          {expanded ? (
+                            <tr className="bg-paper/60">
+                              <td />
+                              <td colSpan={6} className="px-3 py-3">
+                                <ul className="space-y-1.5">
+                                  {item.kommo.leads.map((lead) => (
+                                    <li key={lead.id} className="flex flex-wrap items-baseline gap-x-2">
+                                      {data.kommoBase ? (
+                                        <a
+                                          href={`${data.kommoBase}/leads/detail/${lead.id}`}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="font-medium underline-offset-2 hover:underline"
+                                        >
+                                          {lead.name}
+                                        </a>
+                                      ) : (
+                                        <span className="font-medium">{lead.name}</span>
+                                      )}
+                                      <span
+                                        className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
+                                          lead.result === IGNORE
+                                            ? "bg-paper text-mute line-through"
+                                            : lead.result
+                                              ? "bg-pineSoft text-pine"
+                                              : "bg-brassSoft text-brass"
+                                        }`}
+                                      >
+                                        {resultLabel(lead)}
+                                      </span>
+                                      <span className="text-xs text-mute">
+                                        {lead.via
+                                          ? `por ${SOURCE_LABEL[lead.via.source].toLowerCase()} "${lead.via.label}"`
+                                          : "nenhuma regra bateu"}
+                                        {otherMarks(lead).length
+                                          ? ` · também tem: ${otherMarks(lead)
+                                              .map((mark) => `${SOURCE_LABEL[mark.source].toLowerCase()} "${mark.label}"`)
+                                              .join(", ")}`
+                                          : ""}
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </td>
+                            </tr>
+                          ) : null}
+                        </Fragment>
                       );
                     })}
                   </tbody>
@@ -373,6 +499,85 @@ export function DailyLeadsKommo() {
           </div>
         </>
       ) : null}
+
+      <div className="space-y-3 border-t border-line pt-5">
+        <h3 className="text-lg font-semibold">Remover dias lançados</h3>
+        <p className="max-w-3xl text-sm text-mute">
+          Tira os dias do período de Leads diários. Um dia removido não volta sozinho na rodada das 8h: para trazê-lo de novo,
+          marque o dia na prévia e lance.
+        </p>
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="text-sm">
+            De
+            <input
+              type="date"
+              className="field mt-1"
+              value={removeFrom}
+              onChange={(event) => {
+                setRemoveFrom(event.target.value);
+                setRemoval(null);
+              }}
+            />
+          </label>
+          <label className="text-sm">
+            Até
+            <input
+              type="date"
+              className="field mt-1"
+              value={removeTo}
+              onChange={(event) => {
+                setRemoveTo(event.target.value);
+                setRemoval(null);
+              }}
+            />
+          </label>
+          <label className="flex items-center gap-2 pb-2 text-sm">
+            <input
+              type="checkbox"
+              checked={removeManual}
+              onChange={(event) => {
+                setRemoveManual(event.target.checked);
+                setRemoval(null);
+              }}
+            />
+            Incluir dias editados à mão
+          </label>
+          <button type="button" className="btn" disabled={busy || !removeFrom || !removeTo} onClick={() => remove(true)}>
+            Ver dias que saem
+          </button>
+        </div>
+        {removal ? (
+          <div className="space-y-2 rounded-lg border border-line p-3 text-sm">
+            {removal.days.length ? (
+              <p>
+                {removal.days.length} {removal.days.length === 1 ? "dia sai" : "dias saem"}: {removal.days.map(formatDate).join(", ")}.
+              </p>
+            ) : (
+              <p>Nenhum dia para remover no período.</p>
+            )}
+            {!removeManual && removal.manual ? (
+              <p className="text-mute">
+                {removal.manual} {removal.manual === 1 ? "dia editado à mão fica" : "dias editados à mão ficam"}. Marque &quot;Incluir dias
+                editados à mão&quot; para tirar também.
+              </p>
+            ) : null}
+            {removal.days.length ? (
+              <button
+                type="button"
+                className="btn border-wine text-wine"
+                disabled={busy}
+                onClick={() => {
+                  if (window.confirm(`Remover ${removal.days.length} ${removal.days.length === 1 ? "dia" : "dias"} de Leads diários?`)) {
+                    void remove(false);
+                  }
+                }}
+              >
+                Remover {removal.days.length} {removal.days.length === 1 ? "dia" : "dias"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
     </section>
   );
 }
