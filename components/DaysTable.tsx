@@ -108,7 +108,17 @@ export function DaysTable({
                   <tr key={day.date} className={day.review === "pendente" ? "bg-brassSoft/50" : "bg-card"}>
                     <td className={`sticky-col left-0 px-3 py-2 ${day.review === "pendente" ? "bg-[#fbf6ea]" : "bg-card"}`}>
                       <p className="font-medium">{formatDate(day.date)}</p>
-                      <p className="text-xs text-mute">{WEEKDAYS[weekdayIndex(day.date)].label}</p>
+                      <p className="text-xs text-mute">
+                        {WEEKDAYS[weekdayIndex(day.date)].label}
+                        {day.source === "kommo" ? (
+                          <span
+                            className="ml-1.5 rounded bg-[#e7f1f8] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#1e4d7b]"
+                            title="Montado pelo Kommo. Ao editar à mão, o dia deixa de ser atualizado sozinho."
+                          >
+                            Kommo
+                          </span>
+                        ) : null}
+                      </p>
                       {leads.length > 0 && (
                         <p
                           className="mt-1 max-w-36 text-xs text-brass"

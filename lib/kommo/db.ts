@@ -76,7 +76,26 @@ async function selectAll<T>(client: SupabaseClient, table: string, columns: stri
   return rows;
 }
 
+export function missingRelation(error: { code?: string; message?: string }): boolean {
+  return error.code === "42P01" || error.code === "PGRST205" || /could not find the table/i.test(error.message || "");
+}
+
+function markRow(lead: LeadWrite) {
+  const marks = lead.marks!;
+  return {
+    account_id: lead.accountId,
+    lead_id: lead.id,
+    loss_reason_id: marks.lossReasonId,
+    loss_reason: marks.lossReason,
+    tags: marks.tags,
+    fields: marks.fields,
+    synced_at: lead.syncedAt,
+  };
+}
+
 export function kommoStore(client: SupabaseClient): SyncStore {
+  // Sem supabase/leads-diarios-kommo.sql a leitura dos negócios continua, só sem as marcações.
+  let marksReady = true;
   return {
     async getState(subdomain) {
       const { data, error } = await client.from("kommo_sync_state").select("*").eq("subdomain", subdomain).maybeSingle();
@@ -107,6 +126,14 @@ export function kommoStore(client: SupabaseClient): SyncStore {
       for (let index = 0; index < active.length; index += 200) {
         const { error } = await client.from("kommo_leads").upsert(active.slice(index, index + 200), { onConflict: "account_id,id" });
         if (error) throw error;
+      }
+      const marks = leads.filter((lead) => !lead.isDeleted && lead.marks).map(markRow);
+      for (let index = 0; index < marks.length && marksReady; index += 200) {
+        const { error } = await client
+          .from("kommo_lead_marks")
+          .upsert(marks.slice(index, index + 200), { onConflict: "account_id,lead_id" });
+        if (error && missingRelation(error)) marksReady = false;
+        else if (error) throw error;
       }
       for (let index = 0; index < deleted.length; index += 200) {
         const rows = deleted.slice(index, index + 200).map((lead) => ({

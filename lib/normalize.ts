@@ -47,6 +47,7 @@ export function normalizeState(raw: unknown): LeadState | null {
       declaredQuantity:
         typeof declared === "number" && Number.isFinite(declared) ? Math.round(declared) : null,
       counts,
+      ...(day.source === "kommo" ? { source: "kommo" as const } : {}),
     });
   }
   const analysisRaw = Array.isArray(record.analysis) ? record.analysis : [];

@@ -224,6 +224,9 @@ export function DashboardApp() {
                 <button type="button" className="btn btn-primary" onClick={() => setEditor(null)}>
                   Adicionar dia
                 </button>
+                <Link href="/kommo/configuracoes#leads-diarios" className="btn">
+                  Trazer do Kommo
+                </Link>
                 <button type="button" className="btn" onClick={() => setMotivesOpen(true)}>
                   Novo motivo
                 </button>

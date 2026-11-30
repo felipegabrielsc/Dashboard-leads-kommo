@@ -17,6 +17,7 @@ type DayRow = {
   review: DayRecord["review"];
   pending_count: number;
   declared_quantity: number | null;
+  source?: "manual" | "kommo";
 };
 
 type CountRow = {
@@ -55,12 +56,19 @@ function quotedList(values: string[]): string {
   return `(${values.map((value) => `"${value.replaceAll('"', "")}"`).join(",")})`;
 }
 
+// Sem supabase/leads-diarios-kommo.sql a coluna source não existe e os dias continuam carregando.
+async function fetchDays(client: SupabaseClient) {
+  const withSource = await client.from("days").select("day,review,pending_count,declared_quantity,source").order("day");
+  if (withSource.error?.code !== "42703") return withSource;
+  return client.from("days").select("day,review,pending_count,declared_quantity").order("day");
+}
+
 export async function fetchState(client: SupabaseClient): Promise<LeadState> {
   const { data: sessionData } = await client.auth.getSession();
   const signedIn = Boolean(sessionData.session);
   const [categories, days, counts, analysis] = await Promise.all([
     client.from("categories").select("id,label,group_id,builtin,position").order("position"),
-    client.from("days").select("day,review,pending_count,declared_quantity").order("day"),
+    fetchDays(client),
     client.from("day_counts").select("day,category_id,value"),
     signedIn
       ? client.from("analysis_leads").select("id,phone,day,description")
@@ -94,6 +102,7 @@ export async function fetchState(client: SupabaseClient): Promise<LeadState> {
       pendingCount: row.pending_count,
       declaredQuantity: row.declared_quantity,
       counts: byDay.get(isoDay(row.day)) || {},
+      source: row.source,
     })),
     analysis: ((analysis.data || []) as unknown as AnalysisRow[]).map((row) => ({
       id: row.id,

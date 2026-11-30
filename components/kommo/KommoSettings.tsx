@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { PublicSync } from "@/lib/kommo/types";
 import { KommoShell } from "./KommoShell";
+import { DailyLeadsKommo } from "./DailyLeadsKommo";
 import { SetupChecklist } from "./SetupChecklist";
 import { formatWhen, phaseLabel } from "./labels";
 
@@ -162,6 +163,7 @@ export function KommoSettings() {
           </p>
         </section>
       ) : null}
+      {data?.configured ? <DailyLeadsKommo /> : null}
       {failure && status !== 401 && status !== 503 ? <p className="text-sm text-wine">{failure}</p> : null}
     </KommoShell>
   );

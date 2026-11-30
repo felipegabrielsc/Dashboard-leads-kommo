@@ -15,6 +15,8 @@ export type DayRecord = {
   pendingCount: number;
   declaredQuantity: number | null;
   counts: Record<string, number>;
+  /** "kommo" quando o dia foi montado pelo Kommo e ninguém o editou depois. */
+  source?: "manual" | "kommo";
 };
 
 export type AnalysisLead = {

@@ -33,7 +33,37 @@ export type LeadWrite = {
   isDeleted: boolean;
   url: string;
   syncedAt: string;
+  marks?: LeadMarks;
 };
+
+export type LeadMarks = {
+  lossReasonId: number | null;
+  lossReason: string;
+  tags: string[];
+  fields: { id: number; name: string; value: string }[];
+};
+
+const LIST_FIELD_TYPES = new Set(["select", "multiselect", "radiobutton", "category"]);
+
+export function leadMarks(raw: RawLead): LeadMarks {
+  const reason = raw._embedded?.loss_reason?.[0];
+  const tags = (raw._embedded?.tags || []).map((tag) => (tag.name || "").trim()).filter(Boolean);
+  const fields: LeadMarks["fields"] = [];
+  for (const field of raw.custom_fields_values || []) {
+    const id = Number(field.field_id);
+    if (!id || !LIST_FIELD_TYPES.has(field.field_type || "")) continue;
+    for (const item of field.values || []) {
+      const value = typeof item.value === "string" ? item.value.trim() : "";
+      if (value) fields.push({ id, name: (field.field_name || `Campo ${id}`).trim(), value });
+    }
+  }
+  return {
+    lossReasonId: Number(raw.loss_reason_id || reason?.id) || null,
+    lossReason: (reason?.name || "").trim(),
+    tags: [...new Set(tags)],
+    fields,
+  };
+}
 
 export type PipelineWrite = {
   accountId: number;
@@ -143,6 +173,7 @@ export function toLeadWrite(
     isDeleted: Boolean(context.deleted || raw.is_deleted),
     url: leadUrl(context.subdomain, id),
     syncedAt: context.syncedAt,
+    marks: context.deleted ? undefined : leadMarks(raw),
   };
 }
 

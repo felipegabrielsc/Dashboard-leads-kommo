@@ -74,7 +74,7 @@ function reducer(state: LeadState, action: Action): LeadState {
         ...state,
         days: state.days.map((day) =>
           day.date === action.date
-            ? { ...day, counts: { ...day.counts, [action.categoryId]: action.value } }
+            ? { ...day, source: "manual" as const, counts: { ...day.counts, [action.categoryId]: action.value } }
             : day,
         ),
       };
@@ -84,7 +84,7 @@ function reducer(state: LeadState, action: Action): LeadState {
       return {
         ...state,
         days: state.days.map((day) =>
-          day.date === action.date ? { ...day, declaredQuantity: null } : day,
+          day.date === action.date ? { ...day, source: "manual" as const, declaredQuantity: null } : day,
         ),
       };
     case "add-category":

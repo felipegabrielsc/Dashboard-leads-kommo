@@ -3,7 +3,9 @@ import { kommoCredentials } from "@/lib/kommo/client";
 import { kommoStore } from "@/lib/kommo/db";
 import { explainKommoDb } from "@/lib/kommo/errors";
 import { privateJson } from "@/lib/kommo/http";
-import { stepSync } from "@/lib/kommo/sync";
+import { stepSync, type SyncStep } from "@/lib/kommo/sync";
+import { DailyLeadsSetupError, autoDailyLeads } from "@/lib/kommo/dailyLeadsDb";
+import type { SupabaseClient } from "@supabase/supabase-js";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -34,7 +36,7 @@ export async function GET(request: Request) {
     while (!step.done && Date.now() - started < CRON_BUDGET_MS) {
       step = await stepSync({ store, credentials, mode: "incremental" });
     }
-    return privateJson(step);
+    return privateJson(await withDailyLeads(service, credentials.subdomain, step));
   } catch (error) {
     return privateJson({ error: explainSyncError(error) }, 502);
   }
@@ -55,7 +57,7 @@ export async function POST(request: Request) {
       mode,
       restart: Boolean(body.restart),
     });
-    return privateJson(step);
+    return privateJson(await withDailyLeads(client, credentials.subdomain, step));
   } catch (error) {
     const message = explainSyncError(error);
     return privateJson({ error: message }, 502);
@@ -64,4 +66,16 @@ export async function POST(request: Request) {
 
 function explainSyncError(error: unknown) {
   return explainKommoDb(error);
+}
+
+async function withDailyLeads(client: SupabaseClient, subdomain: string, step: SyncStep) {
+  if (!step.done) return step;
+  try {
+    const state = await kommoStore(client).getState(subdomain);
+    const days = state ? await autoDailyLeads(client, state.accountId) : null;
+    return days ? { ...step, dailyLeads: days } : step;
+  } catch (error) {
+    if (error instanceof DailyLeadsSetupError) return step;
+    return { ...step, dailyLeadsError: explainKommoDb(error) };
+  }
 }
