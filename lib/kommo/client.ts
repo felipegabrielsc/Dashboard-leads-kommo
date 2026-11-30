@@ -34,7 +34,7 @@ export function leadsUrl(subdomain: string, options?: { updatedFrom?: number | n
   const url = new URL("/api/v4/leads", kommoOrigin(subdomain));
   url.searchParams.set("limit", "250");
   url.searchParams.set("page", "1");
-  if (options?.deleted) url.searchParams.set("with", "only_deleted");
+  url.searchParams.set("with", options?.deleted ? "only_deleted" : "loss_reason");
   if (options?.updatedFrom) url.searchParams.set("filter[updated_at][from]", String(options.updatedFrom));
   return url.toString();
 }
@@ -154,6 +154,19 @@ export type RawLead = {
   updated_at?: number;
   closed_at?: number;
   is_deleted?: boolean;
+  loss_reason_id?: number | null;
+  custom_fields_values?: RawCustomField[] | null;
+  _embedded?: {
+    tags?: { id?: number; name?: string }[];
+    loss_reason?: { id?: number; name?: string }[];
+  };
+};
+
+export type RawCustomField = {
+  field_id?: number;
+  field_name?: string;
+  field_type?: string;
+  values?: { value?: unknown; enum_id?: number }[];
 };
 
 export function unixToIso(value: unknown): string | null {
